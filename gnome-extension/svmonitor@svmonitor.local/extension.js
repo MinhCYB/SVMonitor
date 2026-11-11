@@ -927,18 +927,10 @@ export default class SvmonitorExtension extends Extension {
         const boxes = [Main.panel._rightBox, Main.panel._leftBox, Main.panel._centerBox];
         for (const box of boxes) {
             if (!box || typeof box.connect !== 'function') continue;
-        const id = box.connect('child-added', (_container, child) => {
-            if (this._isSvmonitorIndicator(child)) {
-                this._hideAppIndicatorActor(child);
-            } else {
-                this.addTimeout(GLib.PRIORITY_DEFAULT, 150, () => {
-                    if (this._isSvmonitorIndicator(child)) {
-                        this._hideAppIndicatorActor(child);
-                    }
-                    return GLib.SOURCE_REMOVE;
-                });
-            }
-        });
+            const id = box.connect('child-added', (_container, child) => {
+                if (this._isSvmonitorIndicator(child))
+                    this._hideAppIndicatorActor(child);
+            });
             this._signals.push({ obj: box, id });
         }
     }
@@ -965,11 +957,19 @@ export default class SvmonitorExtension extends Extension {
         }
     }
 
+    _appIndicatorActor(actor) {
+        // GNOME 51 inserts PanelMenu.Button.container (a St.Bin), not the
+        // button itself. At login the SNI host often appears after enable().
+        return actor?.get_child?.() ?? actor;
+    }
+
     _isSvmonitorIndicator(actor) {
-        return Boolean(actor && actor !== this._indicator && actor._indicator?.id === 'svmonitor');
+        const button = this._appIndicatorActor(actor);
+        return Boolean(button && button !== this._indicator && button._indicator?.id === 'svmonitor');
     }
 
     _hideAppIndicatorActor(actor) {
+        actor = this._appIndicatorActor(actor);
         if (!actor || this._hiddenIndicatorActor === actor) return;
 
         this._restoreAppIndicator();
@@ -985,6 +985,7 @@ export default class SvmonitorExtension extends Extension {
 
         this._hiddenIndicatorNotifyId = actor.connect('notify::visible', () => {
             if (this._hiddenIndicatorActor && this._hiddenIndicatorActor.visible) {
+                this._indicatorOrigVisible = true;
                 this._hiddenIndicatorActor.visible = false;
             }
         });

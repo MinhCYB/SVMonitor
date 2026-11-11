@@ -9,22 +9,53 @@ cargo build --release --bin svmonitor
 install -m755 target/release/svmonitor ~/.local/bin/svmonitor.new
 mv ~/.local/bin/svmonitor.new ~/.local/bin/svmonitor
 scripts/install-gnome-extension.sh
-gnome-extensions enable svmonitor@svmonitor.local
 ```
 
 The native extension reads the daemon's cached `state.json`. Actions invoke the typed `svmonitor ui` CLI asynchronously; only Check/Refresh All requests a probe. Existing SSH config, keys, notifications and monitoring remain managed by Rust.
 
-## First registration in an already-running session
+## Persistent registration and startup
 
-GNOME 51 does not discover a new local extension UUID through EnableExtension; ReloadExtension is deprecated. Do not restart GNOME Shell or log out while other work is running.
+The installer installs the standard per-user extension directory and persists this UUID in
+GNOME's `org.gnome.shell enabled-extensions`, removing it from `disabled-extensions` (which
+takes precedence). Other UUIDs and the global user-extension switch are preserved. GNOME
+discovers the directory and initializes `extension.js` at each normal user-session startup.
+No Looking Glass registration, D-Bus Eval, unsafe mode, or login helper is required.
 
-With explicit user permission, open Looking Glass (`Alt+F2`, `lg`) and evaluate this one-time registration command:
+For an extension already known to the running Shell, installation requests immediate enable.
+A newly installed UUID may require the next normal login for discovery; the installer reports
+that condition instead of restarting Wayland Shell. Updated ES modules also take effect at
+the next login, since GNOME caches imports. Do not log out or reboot while other work runs.
 
-```js
-(async () => { const m = Main.extensionManager; const u = 'svmonitor@svmonitor.local'; const d = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_data_dir(), 'gnome-shell', 'extensions', u])); if (!m.lookup(u)) { const e = m.createExtensionObject(u, d, 2); await m.loadExtension(e); } return m.enableExtension(u); })()
-```
+The extension does not start `svmonitor run` or install another autostart process. Keep the
+existing daemon service or XDG autostart configuration. Daemon and AppIndicator host startup
+order is independent: missing runtime directories are retried, and late panel buttons are
+recognized through GNOME 51's container wrapper. Only the exact `svmonitor` SNI is hidden;
+disable or failed initialization restores it. Rust's per-user lock remains unchanged.
 
-This registers only SVMonitor; it does not enable global unsafe mode or restart the Shell. Close Looking Glass with Escape. Do not repeat registration to hot-reload changed ES modules: GNOME caches imported extension code for the session.
+If GNOME's global user-extension switch is off, installation cannot override that deliberate
+setting. Likewise, manually disabling SVMonitor keeps it disabled across login until enabled
+again. The legacy AppIndicator remains the fallback in those cases.
+
+## Persistence regression checks
+
+Run `python3 scripts/test-gnome-lifecycle.py` on a machine with GNOME 51 and a working GPU
+render node. It installs into a temporary XDG home, starts two disposable headless Wayland
+Shell sessions on a private D-Bus, and checks cold initialization plus 16 lifecycle assertions
+per session: delayed cache directory, late/wrapped SNI, exact identity, visibility updates,
+disable/re-enable, injected initialization failure and resource cleanup. No monitoring daemon
+is launched. It does not restart or log out the working desktop. The expected enable-failure
+log comes from fault injection. This is real GNOME Shell execution, not a physical reboot.
+
+Installer regressions: `python3 tests/test_installer.py` (14 passed), using real isolated
+GSettings keyfiles. GNOME 51.1 Wayland validation: both cold startups passed all 16 lifecycle
+checks; a native popup screenshot was inspected in the disposable session. The working
+session also transitioned INACTIVE → ACTIVE via `gnome-extensions disable/enable` while the
+daemon retained PID 5016 with zero service restarts. No physical reboot was performed.
+
+The physical reboot/login acceptance check still requires an authorized reboot. After that
+login, `gnome-extensions info svmonitor@svmonitor.local` must report `ACTIVE`, opening the
+panel icon must show the native popup, and `systemctl --user show svmonitor.service -p MainPID`
+must identify the single existing daemon. No registration command should be run.
 
 ## Rollback
 
