@@ -32,7 +32,7 @@ nhận thông báo khi kết nối có vấn đề và mở terminal SSH mà kh�
   cảnh báo khi mạng cục bộ gặp sự cố.
 - **Quick SSH:** mở terminal mặc định qua `xdg-terminal-exec`, hoặc chọn terminal riêng cho SVMonitor.
 - **Lịch sử, autostart và CLI:** vẫn dùng được khi desktop không có khay hệ thống.
-- **GNOME 51 native panel:** extension tùy chọn dùng popup GNOME neo ngay dưới panel, không mở cửa sổ GTK; installer lưu trạng thái enable cho mỗi lần đăng nhập, tự ẩn AppIndicator trùng và khôi phục fallback khi disable/lỗi. Xem [cài đặt, kiểm chứng và rollback](docs/GNOME.md).
+- **GNOME 51 native panel:** extension tùy chọn dùng popup GNOME neo ngay dưới panel, không mở cửa sổ GTK; installer lưu enable cho mỗi lần đăng nhập. Ownership qua session D-Bus khiến daemon không đăng ký AppIndicator khi native đang hoạt động và khôi phục tray khi disable/lỗi, không ẩn actor hay chạy thêm engine. Xem [cài đặt, kiểm chứng và rollback](docs/GNOME.md).
 ## Giao diện thực tế
 
 <p align="center">

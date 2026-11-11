@@ -26,6 +26,12 @@ import {
     canExecuteSsh,
 } from './model.js';
 
+const LEASE_BUS_NAME = 'io.github.MinhCYB.SVMonitor.NativeFrontend';
+const DAEMON_BUS_NAME = 'io.github.MinhCYB.SVMonitor.Daemon';
+const DAEMON_OBJECT_PATH = '/io/github/MinhCYB/SVMonitor/Daemon';
+const DAEMON_INTERFACE_NAME = 'io.github.MinhCYB.SVMonitor.Daemon';
+const DAEMON_RECONCILE_METHOD = 'ReconcileFrontend';
+
 const SvmonitorIndicator = GObject.registerClass({GTypeName: 'SvmonitorNativeIndicator'},
 class SvmonitorIndicator extends PanelMenu.Button {
     _init(extension) {
@@ -654,45 +660,215 @@ class SvmonitorIndicator extends PanelMenu.Button {
 });
 
 export default class SvmonitorExtension extends Extension {
-    enable() {
+    async enable() {
+        if (this._indicator || this._nameOwnerId) {
+            this.disable();
+        }
+
+        const generation = (this._lifecycleGeneration ?? 0) + 1;
+        this._lifecycleGeneration = generation;
+
         try {
-            this._enableInternal();
+            await this._enableInternal(generation);
         } catch (e) {
+            if (this._lifecycleGeneration !== generation) {
+                // Cancelled / stale enable: do NOT tear down new generation, just return
+                return;
+            }
             console.error(`[SVMonitor] Enable failure, cleaning up: ${e}`);
             this.disable();
             throw e;
         }
     }
 
-    _enableInternal() {
+    async _enableInternal(generation) {
         this._cancellable = new Gio.Cancellable();
         this._timers = new Set();
         this._signals = [];
         this._snapshot = null;
         this._daemonAlive = false;
-
-        this._hiddenIndicatorActor = null;
-        this._hiddenIndicatorDestroyId = 0;
-        this._hiddenIndicatorNotifyId = 0;
-        this._indicatorOrigVisible = null;
+        this._nameOwnerId = 0;
+        this._hasLease = false;
 
         this._fileMonitor = null;
         this._reloadTimeoutId = 0;
         this._dirRetryTimeoutId = 0;
         this._feedbackTimeoutId = 0;
 
-        // Create Panel Button
+        // 1. Create hidden native button
         this._indicator = new SvmonitorIndicator(this);
+        this._indicator.visible = false;
+        if (this._indicator.container) {
+            this._indicator.container.visible = false;
+        }
         Main.panel.addToStatusArea(this.uuid, this._indicator, 1, 'right');
 
-        // Setup async cache monitoring
+        if (this._lifecycleGeneration !== generation || this._cancellable.is_cancelled()) {
+            return;
+        }
+
+        // 2. Setup async cache monitoring
         this._initCacheMonitor();
 
-        // Setup AppIndicator actor takeover
-        this._setupAppIndicatorTakeover();
+        // 3. Acquire D-Bus lease name
+        await this._acquireLease(generation);
+
+        if (this._lifecycleGeneration !== generation || this._cancellable.is_cancelled()) {
+            return;
+        }
+
+        // 4. Reconcile with daemon (if running)
+        await this._reconcileDaemon(generation);
+
+        if (this._lifecycleGeneration !== generation || this._cancellable.is_cancelled()) {
+            return;
+        }
+
+        // 5. Readiness complete: reveal native button
+        if (this._indicator) {
+            this._indicator.visible = true;
+            if (this._indicator.container) {
+                this._indicator.container.visible = true;
+            }
+        }
+    }
+
+    _acquireLease(generation) {
+        return new Promise((resolve, reject) => {
+            const cancellable = this._cancellable;
+            if (this._lifecycleGeneration !== generation || !cancellable || cancellable.is_cancelled()) {
+                reject(new Error('Extension disabled or cancelled before lease acquisition'));
+                return;
+            }
+
+            const connection = Gio.DBus.session;
+            if (!connection) {
+                reject(new Error('D-Bus session bus unavailable'));
+                return;
+            }
+
+            let settled = false;
+            let cancelId = 0;
+
+            const cleanupAndReject = (err) => {
+                if (settled) return;
+                settled = true;
+                if (this._nameOwnerId) {
+                    const id = this._nameOwnerId;
+                    this._nameOwnerId = 0;
+                    GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                        Gio.bus_unown_name(id);
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
+                this._hasLease = false;
+                reject(err);
+            };
+
+            if (cancellable) {
+                cancelId = cancellable.connect(() => {
+                    cleanupAndReject(new Error('Cancelled during lease acquisition'));
+                });
+            }
+
+            try {
+                this._nameOwnerId = Gio.bus_own_name(
+                    Gio.BusType.SESSION,
+                    LEASE_BUS_NAME,
+                    Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+                    null,
+                    (_conn, name) => {
+                        if (this._lifecycleGeneration !== generation || cancellable.is_cancelled()) {
+                            cleanupAndReject(new Error('Extension disabled while acquiring lease'));
+                            return;
+                        }
+                        this._hasLease = true;
+                        if (!settled) {
+                            settled = true;
+                            if (cancelId && !cancellable.is_cancelled()) {
+                                try {
+                                    cancellable.disconnect(cancelId);
+                                } catch {}
+                                cancelId = 0;
+                            }
+                            resolve();
+                        }
+                    },
+                    (_conn, name) => {
+                        if (!settled) {
+                            cleanupAndReject(new Error(`Failed to acquire D-Bus lease name: ${name} (already owned or unavailable)`));
+                        } else if (this._lifecycleGeneration === generation) {
+                            this._hasLease = false;
+                            console.warn(`[SVMonitor] D-Bus lease name lost: ${name}; disabling native frontend`);
+                            try {
+                                this.disable();
+                            } catch (err) {
+                                console.error(`[SVMonitor] Error disabling after lease loss: ${err}`);
+                            }
+                        }
+                    }
+                );
+            } catch (e) {
+                cleanupAndReject(e);
+            }
+        });
+    }
+
+    _reconcileDaemon(generation) {
+        return new Promise((resolve, reject) => {
+            const cancellable = this._cancellable;
+            if (this._lifecycleGeneration !== generation || !cancellable || cancellable.is_cancelled()) {
+                reject(new Error('Extension disabled before daemon reconcile'));
+                return;
+            }
+
+            const connection = Gio.DBus.session;
+            if (!connection) {
+                reject(new Error('D-Bus session bus unavailable for daemon reconcile'));
+                return;
+            }
+
+            connection.call(
+                DAEMON_BUS_NAME,
+                DAEMON_OBJECT_PATH,
+                DAEMON_INTERFACE_NAME,
+                DAEMON_RECONCILE_METHOD,
+                null,
+                null,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                cancellable,
+                (conn, res) => {
+                    if (this._lifecycleGeneration !== generation || cancellable.is_cancelled()) {
+                        reject(new Error('Extension disabled during daemon reconcile'));
+                        return;
+                    }
+
+                    try {
+                        conn.call_finish(res);
+                        resolve();
+                    } catch (e) {
+                        if (
+                            e.matches(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN) ||
+                            e.matches(Gio.DBusError, Gio.DBusError.NAME_HAS_NO_OWNER)
+                        ) {
+                            // Daemon is absent; safe fallback
+                            resolve();
+                        } else if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
+                            reject(e);
+                        } else {
+                            console.error(`[SVMonitor] Daemon handshake failed: ${e.message}`);
+                            reject(e);
+                        }
+                    }
+                }
+            );
+        });
     }
 
     disable() {
+        this._lifecycleGeneration = (this._lifecycleGeneration ?? 0) + 1;
+
         // 1. Cancel all async operations
         if (this._cancellable) {
             this._cancellable.cancel();
@@ -717,28 +893,40 @@ export default class SvmonitorExtension extends Extension {
             this._fileMonitor = null;
         }
 
-        // 4. Disconnect external signals (panel box child-added, etc.)
+        // 4. Disconnect external signals
         if (this._signals) {
             for (const { obj, id } of this._signals) {
                 try {
                     if (obj && typeof obj.disconnect === 'function') {
                         obj.disconnect(id);
                     }
-                } catch {
-                    // Object may be destroyed
-                }
+                } catch {}
             }
             this._signals = [];
         }
 
-        // 5. Restore AppIndicator visibility
-        this._restoreAppIndicator();
-
-        // 6. Destroy indicator
+        // 5. Remove native panel button FIRST
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
         }
+
+        // 6. Release D-Bus lease AFTER native button is removed
+        if (this._nameOwnerId) {
+            const id = this._nameOwnerId;
+            const hadLease = this._hasLease;
+            this._nameOwnerId = 0;
+            this._hasLease = false;
+            if (hadLease) {
+                Gio.bus_unown_name(id);
+            } else {
+                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    Gio.bus_unown_name(id);
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+        }
+        this._hasLease = false;
 
         this._snapshot = null;
         this._daemonAlive = false;
@@ -920,100 +1108,6 @@ export default class SvmonitorExtension extends Extension {
         });
     }
 
-    _setupAppIndicatorTakeover() {
-        this._scanAndHideAppIndicator();
-
-        // Watch panel boxes for recreated or newly added actors without touching AppIndicator code
-        const boxes = [Main.panel._rightBox, Main.panel._leftBox, Main.panel._centerBox];
-        for (const box of boxes) {
-            if (!box || typeof box.connect !== 'function') continue;
-            const id = box.connect('child-added', (_container, child) => {
-                if (this._isSvmonitorIndicator(child))
-                    this._hideAppIndicatorActor(child);
-            });
-            this._signals.push({ obj: box, id });
-        }
-    }
-
-    _scanAndHideAppIndicator() {
-        if (Main.panel?.statusArea) {
-            for (const item of Object.values(Main.panel.statusArea)) {
-                if (item && this._isSvmonitorIndicator(item)) {
-                    this._hideAppIndicatorActor(item);
-                    return;
-                }
-            }
-        }
-
-        const boxes = [Main.panel._rightBox, Main.panel._leftBox, Main.panel._centerBox];
-        for (const box of boxes) {
-            if (!box?.get_children) continue;
-            for (const child of box.get_children()) {
-                if (this._isSvmonitorIndicator(child)) {
-                    this._hideAppIndicatorActor(child);
-                    return;
-                }
-            }
-        }
-    }
-
-    _appIndicatorActor(actor) {
-        // GNOME 51 inserts PanelMenu.Button.container (a St.Bin), not the
-        // button itself. At login the SNI host often appears after enable().
-        return actor?.get_child?.() ?? actor;
-    }
-
-    _isSvmonitorIndicator(actor) {
-        const button = this._appIndicatorActor(actor);
-        return Boolean(button && button !== this._indicator && button._indicator?.id === 'svmonitor');
-    }
-
-    _hideAppIndicatorActor(actor) {
-        actor = this._appIndicatorActor(actor);
-        if (!actor || this._hiddenIndicatorActor === actor) return;
-
-        this._restoreAppIndicator();
-
-        this._hiddenIndicatorActor = actor;
-        this._indicatorOrigVisible = actor.visible;
-
-        this._hiddenIndicatorDestroyId = actor.connect('destroy', () => {
-            this._hiddenIndicatorActor = null;
-            this._hiddenIndicatorDestroyId = 0;
-            this._hiddenIndicatorNotifyId = 0;
-        });
-
-        this._hiddenIndicatorNotifyId = actor.connect('notify::visible', () => {
-            if (this._hiddenIndicatorActor && this._hiddenIndicatorActor.visible) {
-                this._indicatorOrigVisible = true;
-                this._hiddenIndicatorActor.visible = false;
-            }
-        });
-
-        actor.visible = false;
-    }
-
-    _restoreAppIndicator() {
-        if (this._hiddenIndicatorActor) {
-            try {
-                if (this._hiddenIndicatorDestroyId) {
-                    this._hiddenIndicatorActor.disconnect(this._hiddenIndicatorDestroyId);
-                    this._hiddenIndicatorDestroyId = 0;
-                }
-                if (this._hiddenIndicatorNotifyId) {
-                    this._hiddenIndicatorActor.disconnect(this._hiddenIndicatorNotifyId);
-                    this._hiddenIndicatorNotifyId = 0;
-                }
-                this._hiddenIndicatorActor.visible = this._indicatorOrigVisible !== null
-                    ? this._indicatorOrigVisible
-                    : true;
-            } catch {
-                // Actor might already be destroyed
-            }
-            this._hiddenIndicatorActor = null;
-        }
-        this._indicatorOrigVisible = null;
-    }
 
     _getExecutablePath() {
         const home = GLib.get_home_dir();

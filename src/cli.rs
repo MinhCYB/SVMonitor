@@ -4,7 +4,8 @@ use crate::engine::{Cmd, Engine, Handle};
 use crate::health::{Context, Outcome, Tracker};
 use crate::model::*;
 use crate::probe::{self, ProbeResult, ProbeSpec};
-use crate::tray::{self, SvTray};
+use crate::frontend::FrontendManager;
+use crate::tray;
 use crate::util::{fmt_ago, fmt_duration, fmt_kib, fmt_rate, now_unix};
 use crate::{autostart, history, ipc, launcher, localnet, sshconfig, tailscale};
 use anyhow::{Context as _, Result, bail};
@@ -875,35 +876,9 @@ fn run_daemon(paths: Paths, headless: bool, no_notify: bool) -> Result<()> {
         !no_notify,
     );
     install_signals(handle.clone(), sig_set, paths.clone())?;
-    let mut tray_handle = None;
-    if !headless {
-        use ksni::blocking::TrayMethods;
-        match SvTray::new(handle.clone(), &paths, cfg.clone())
-            .assume_sni_available(true)
-            .spawn()
-        {
-            Ok(h) => {
-                let h = std::sync::Arc::new(h);
-                let th = h.clone();
-                engine.add_sink(Box::new(move |s: &Snapshot| {
-                    let s = s.clone();
-                    th.update(move |t| t.snap = s);
-                }));
-                tray_handle = Some(h);
-                if tray::watcher_present() {
-                    eprintln!("svmonitor: tray started ({} servers)", cfg.servers.len());
-                } else {
-                    eprintln!(
-                        "svmonitor: tray registered but no StatusNotifierWatcher is running, so no icon is visible yet.\n  GNOME: install/enable the AppIndicator extension (Arch: gnome-shell-extension-appindicator, Debian: gnome-shell-extension-appindicator).\n  The monitor keeps working (notifications, `svmonitor status`) and the icon appears automatically once a tray host starts."
-                    );
-                }
-            }
-            Err(e) => eprintln!(
-                "svmonitor: no system tray ({e}); running headless. Use `svmonitor status` or run with --headless."
-            ),
-        }
-    }
-    if tray_handle.is_none() {
+    let frontend = FrontendManager::start(handle.clone(), &paths, cfg.clone(), headless);
+    engine.add_sink(frontend.snapshot_sink());
+    if headless || frontend.is_headless_fallback() {
         engine.add_event_sink(Box::new(|e: &Event| {
             println!(
                 "{} {} [{:?}] {}",
@@ -920,9 +895,7 @@ fn run_daemon(paths: Paths, headless: bool, no_notify: bool) -> Result<()> {
         );
     }
     engine.run();
-    if let Some(h) = tray_handle {
-        h.shutdown().wait();
-    }
+    frontend.shutdown();
     Ok(())
 }
 

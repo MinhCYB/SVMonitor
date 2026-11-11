@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod dashboard;
 pub mod engine;
+pub mod frontend;
 pub mod health;
 pub mod history;
 pub mod ipc;

@@ -26,11 +26,27 @@ A newly installed UUID may require the next normal login for discovery; the inst
 that condition instead of restarting Wayland Shell. Updated ES modules also take effect at
 the next login, since GNOME caches imports. Do not log out or reboot while other work runs.
 
+Upgrade the daemon binary and extension together. Installing files does not replace an
+already running daemon or GNOME's cached extension module. Without restarting the working
+desktop, the complete new pairing takes effect at the next normal login. Do not use Looking
+Glass or a differently named module to bypass Shell's module cache.
+
 The extension does not start `svmonitor run` or install another autostart process. Keep the
-existing daemon service or XDG autostart configuration. Daemon and AppIndicator host startup
-order is independent: missing runtime directories are retried, and late panel buttons are
-recognized through GNOME 51's container wrapper. Only the exact `svmonitor` SNI is hidden;
-disable or failed initialization restores it. Rust's per-user lock remains unchanged.
+existing daemon service or XDG autostart configuration. A healthy native frontend owns
+`io.github.MinhCYB.SVMonitor.NativeFrontend` on the session D-Bus. The daemon checks that
+ownership before creating a StatusNotifierItem and watches ownership changes. While native
+is active, no legacy SNI is exported; no AppIndicator actors or other apps are touched.
+
+At enable, the native button stays hidden until ownership is acquired and the daemon has
+acknowledged tray shutdown through `ReconcileFrontend`. If the daemon is not running yet,
+it observes the ownership on startup and starts without a tray. The same rule applies after
+daemon restart. Monitoring, notifications, cache and SSH commands use the same Rust engine.
+Disable removes the native button and releases ownership; the running daemon recreates its
+tray without restart. Shell/session exit also releases the D-Bus name automatically.
+
+`svmonitor run --headless` explicitly forbids tray creation, including fallback. It is not the
+automatic GNOME mode: use ordinary `svmonitor run` if automatic legacy fallback is wanted.
+`--no-notify` remains independent. Other desktops retain the native tray by default.
 
 If GNOME's global user-extension switch is off, installation cannot override that deliberate
 setting. Likewise, manually disabling SVMonitor keeps it disabled across login until enabled
@@ -38,19 +54,23 @@ again. The legacy AppIndicator remains the fallback in those cases.
 
 ## Persistence regression checks
 
-Run `python3 scripts/test-gnome-lifecycle.py` on a machine with GNOME 51 and a working GPU
-render node. It installs into a temporary XDG home, starts two disposable headless Wayland
-Shell sessions on a private D-Bus, and checks cold initialization plus 16 lifecycle assertions
-per session: delayed cache directory, late/wrapped SNI, exact identity, visibility updates,
-disable/re-enable, injected initialization failure and resource cleanup. No monitoring daemon
-is launched. It does not restart or log out the working desktop. The expected enable-failure
-log comes from fault injection. This is real GNOME Shell execution, not a physical reboot.
+Run `python3 tests/test_installer.py` for isolated installer regressions and
+`python3 scripts/test-gnome-lifecycle.py` for real GNOME 51 Wayland lifecycle checks.
+The Shell runner uses a temporary XDG home, explicit keyfile GSettings backend and private
+D-Bus. It never restarts or logs out the working desktop. Expected initialization-error logs
+come from fault injection. A cold disposable Shell is not a physical reboot.
 
-Installer regressions: `python3 tests/test_installer.py` (14 passed), using real isolated
-GSettings keyfiles. GNOME 51.1 Wayland validation: both cold startups passed all 16 lifecycle
-checks; a native popup screenshot was inspected in the disposable session. The working
-session also transitioned INACTIVE → ACTIVE via `gnome-extensions disable/enable` while the
-daemon retained PID 5016 with zero service restarts. No physical reboot was performed.
+Ownership validation on GNOME 51.1 Wayland: two disposable cold startups passed 37 lifecycle
+assertions each. The integrated real-daemon runner (`--with-daemon`) verified daemon-first
+startup, SNI withdrawal after handshake, tray restoration on disable, and daemon restart with
+the native lease already held. `--screenshot PATH` captures the opened native popup. Rust
+private-bus regressions additionally cover spurious reconcile calls, rapid ownership changes,
+explicit headless mode and engine continuity. Desktop D-Bus tests exercise notifications;
+`native_ui` and `daemon_lifecycle` tests exercise CLI/SSH dispatch and cache/reload behavior.
+
+The installed working daemon was deliberately not restarted during deployment; the verified
+release binary and extension files are staged for the next normal login. Do not interpret
+the old in-memory extension as a hot-loaded verification of this upgrade.
 
 The physical reboot/login acceptance check still requires an authorized reboot. After that
 login, `gnome-extensions info svmonitor@svmonitor.local` must report `ACTIVE`, opening the
@@ -63,7 +83,7 @@ must identify the single existing daemon. No registration command should be run.
 gnome-extensions disable svmonitor@svmonitor.local
 ```
 
-The extension destroys its panel button, cancels its own I/O/timers, and restores SVMonitor's original AppIndicator visibility. The daemon and other extensions keep running. The previous menu and optional `svmonitor-popup` remain available for rollback. No AppIndicator files or global settings are modified.
+The extension destroys its panel button, cancels I/O/timers and releases its D-Bus ownership. The running daemon restores the legacy SNI without restarting its engine (unless explicitly started with `--headless`). The previous menu and optional `svmonitor-popup` remain available. No AppIndicator files or global settings are modified.
 
 ## Desktop behavior
 
@@ -88,7 +108,7 @@ is last. Detail text opacity is raised without changing the theme foreground or 
 - GNOME 51.1 Wayland, two live server caches: native panel popup, two cards, CPU/RAM columns, RX/TX and details. Direct Shell screenshots avoid portal screenshot UI closing the popup.
 - Check, Refresh All, Pause/Resume and SSH launcher exercised through the extension; SSH terminal process observed. Settings launched the default editor. Manage drawer exposes removal; real server removal deliberately not exercised.
 - Offline presentation uses last-known values, suppresses current throughput; isolated fixtures never interrupt a server. Sixteen-server fixture: list height 520 logical px, menu 614 px, footer 52 px.
-- Disable restores the original SVMonitor AppIndicator; re-enable succeeds. Exact SNI id matching excludes `svmonitor-helper` even with the same title. No unrelated indicator is hidden.
+- Native/legacy coordination now uses session D-Bus ownership rather than hiding AppIndicator actors. Legacy actor-takeover checks from the previous implementation are superseded by frontend ownership regressions.
 - Current monitor geometry: 1920×1080 and 2560×1440. Shell theme scale switched to 2 and restored to 1; this is a runtime smoke check, not exhaustive fractional-scaling or alternate-monitor visual verification.
 - GJS presentation regressions: 76 passed. Rust `native_ui` integration checks: 3 passed. Only GNOME 51 is declared supported by this extension.
 - Final polish: `test_widgets.js` checks real Shell actors at 0/1/5/10/50/90/99/100%, collapsed/expanded, offline/stale and sixteen servers: 124 checks passed in each dark/light theme. Disk width equals its Details resource width; CPU/RAM remain 180 px. Original theme restored.

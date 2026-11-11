@@ -18,7 +18,7 @@ or local tailscaled is down; nothing is alerted), **monitoring off**.
 ## Commands
 | Command | Purpose |
 |---|---|
-| `run [--headless] [--no-notify]` | daemon; tray if a tray host exists |
+| `run [--headless] [--no-notify]` | daemon; automatically suppresses SNI while GNOME native frontend owns its D-Bus name; `--headless` always forbids tray, notifications remain enabled unless `--no-notify` |
 | `status [--json] [-w]` | state of the running daemon (probes once if not running); exit code 0 ok, 1 warning/local, 2 down/attention |
 | `check [names] [--json]` | immediate probe, no daemon needed |
 | `list`, `discover`, `import [--all] [names]` | server management |
@@ -33,6 +33,11 @@ or local tailscaled is down; nothing is alerted), **monitoring off**.
 `svmonitor reload` and `systemctl --user reload svmonitor.service` apply configuration in the existing
 process; neither restarts monitoring nor creates another instance. Invalid TOML is rejected and the
 previous valid configuration remains active (the error is logged in the journal).
+
+GNOME 51's native extension coordinates frontend ownership with the daemon on the session
+D-Bus. Normal `run` uses the tray on other desktops and restores it if the native extension
+is disabled or fails. There is one engine throughout; frontend transitions do not restart
+monitoring. See [native GNOME installation and fallback](GNOME.md).
 
 ### Default terminal
 
